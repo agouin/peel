@@ -639,6 +639,14 @@ impl<'a> ZipPipeline<'a> {
             sink.begin_entry(index, &entry.name, entry.uncompressed_size, entry.crc32)
                 .map_err(ZipPipelineError::Sink)?
         };
+        // AE-2 entries store a zero CRC by spec; the
+        // HMAC (checked by the AES reader) is their integrity check.
+        if entry
+            .aes
+            .is_some_and(|a| a.version == crate::zip::format::AesVersion::Ae2)
+        {
+            sink.skip_crc_check();
+        }
 
         // Stream the entry's compressed bytes through the codec.
         // For STORED resume, skip the bytes already on disk; for
@@ -1791,6 +1799,16 @@ mod tests {
     /// DEFLATE=8, etc.). `inner_compressed` is the already-compressed
     /// bytes that go through AES.
     fn build_zip_aes(entries: &[AesEntrySpec<'_>], password: &Password) -> Vec<u8> {
+        build_zip_aes_version(entries, password, crate::zip::AesVersion::Ae1)
+    }
+
+    /// [`build_zip_aes`] with an explicit AE version. AE-2 entries
+    /// store 0 in the CRC field, as the WinZip AES spec requires.
+    fn build_zip_aes_version(
+        entries: &[AesEntrySpec<'_>],
+        password: &Password,
+        version: crate::zip::AesVersion,
+    ) -> Vec<u8> {
         use crate::zip::{AesStrength as AesS, AesVersion, AES_EXTRA_HEADER_ID};
         fn build_aes_extra_body(
             version: AesVersion,
@@ -1832,7 +1850,7 @@ mod tests {
         for (name, strength, inner_method, raw, inner_compressed) in entries {
             let lfh_offset = out.len() as u32;
             // Build AES extra field.
-            let body = build_aes_extra_body(AesVersion::Ae1, *strength, *inner_method);
+            let body = build_aes_extra_body(version, *strength, *inner_method);
             let mut extra_record = Vec::new();
             extra_record.extend_from_slice(&AES_EXTRA_HEADER_ID.to_le_bytes());
             extra_record.extend_from_slice(&(body.len() as u16).to_le_bytes());
@@ -1842,7 +1860,10 @@ mod tests {
             // so the test is reproducible.
             let salt = vec![0x33u8; strength.salt_len()];
             let envelope = build_aes_envelope(password, *strength, &salt, inner_compressed);
-            let crc = ieee(raw);
+            let crc = match version {
+                AesVersion::Ae1 => ieee(raw),
+                AesVersion::Ae2 => 0,
+            };
 
             // LFH
             out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
@@ -1994,6 +2015,60 @@ mod tests {
         sink.close().expect("close");
         assert_eq!(stats.entries_extracted, 1);
         assert_eq!(fs::read(root.join("secret.txt")).unwrap(), payload);
+    }
+
+    #[test]
+    fn extracts_ae2_entry_whose_crc_field_is_zero() {
+        // AE-2 entries store 0 in the CRC field; the HMAC is their
+        // only integrity check, so the sink must not compare the CRC.
+        let root = unique_dir("aes-ae2");
+        let _g_root = CleanupOnDrop(root.clone());
+
+        let pw_bytes = "hunter2";
+        let env_guard = EnvVarGuard::new("AE2", pw_bytes);
+        let password = Password::new(pw_bytes.as_bytes().to_vec());
+        let payload = b"AE-2 stores a zero CRC";
+        let archive = build_zip_aes_version(
+            &[(
+                "ae2.txt",
+                crate::zip::AesStrength::Aes256,
+                0, // inner method = STORED
+                payload,
+                payload,
+            )],
+            &password,
+            crate::zip::AesVersion::Ae2,
+        );
+
+        let (sparse, bitmap, sparse_path, download_done, outcome) = ready_sparse(&archive, 4096);
+        let _g_sparse = CleanupOnDrop(sparse_path);
+
+        let cursor = Arc::new(AtomicU64::new(0));
+        let pw_source = PasswordSource::Env(std::ffi::OsString::from(&env_guard.name));
+        let pipeline = ZipPipeline {
+            config: ZipPipelineConfig {
+                total_size: archive.len() as u64,
+                chunk_size: 4096,
+                poll_interval: Duration::from_millis(1),
+                initial_tail_window: MAX_EOCD_TAIL_BYTES,
+            },
+            sparse: &sparse,
+            bitmap: &bitmap,
+            cursor: &cursor,
+            download_done: &download_done,
+            download_outcome: &outcome,
+            progress_state: None,
+            password_source: Some(&pw_source),
+            password_label: "test-archive.zip",
+        };
+        let mut sink = ZipSink::new(&root).expect("sink");
+        let puncher = NoopPuncher::new();
+        let stats = pipeline
+            .run(&mut sink, &puncher, ZipResumeState::default(), |_| Ok(()))
+            .expect("run");
+        sink.close().expect("close");
+        assert_eq!(stats.entries_extracted, 1);
+        assert_eq!(fs::read(root.join("ae2.txt")).unwrap(), payload);
     }
 
     #[test]
