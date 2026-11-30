@@ -381,3 +381,91 @@ pub fn build_aes_copy_sevenz(
     archive.extend(trailer);
     archive
 }
+
+/// Variant of [`build_aes_copy_sevenz`] whose header is encrypted as
+/// well, the shape 7-Zip writes for "Encrypt file names" (`-mhe=on`).
+///
+/// The plain header [`build_aes_copy_sevenz`] produces is AES-256-CBC
+/// encrypted with the same key (and `header_iv`), stored as a second
+/// packed stream after the file data, and the start header points at
+/// a `kEncodedHeader` block describing that one-coder AES folder.
+pub fn build_aes_copy_sevenz_encrypted_header(
+    password: &[u8],
+    salt: &[u8; 16],
+    iv: &[u8; 16],
+    header_iv: &[u8; 16],
+    power: u8,
+    files: &[(&str, Vec<u8>)],
+) -> Vec<u8> {
+    use peel::crypto::aes::{Aes256, AesBlockCipher};
+    use peel::crypto::sevenz_kdf::{password_to_utf16le, sevenz_derive_key};
+
+    let plain = build_aes_copy_sevenz(password, salt, iv, power, files);
+    let field = |at: usize| u64::from_le_bytes(plain[at..at + 8].try_into().unwrap());
+    let header_offset = field(12) as usize;
+    let header_len = field(20) as usize;
+    let data = &plain[32..32 + header_offset];
+    let header = &plain[32 + header_offset..32 + header_offset + header_len];
+
+    let pw_utf16 = password_to_utf16le(
+        std::str::from_utf8(password).expect("UTF-8 password for the encrypted header"),
+    );
+    let key = sevenz_derive_key(&pw_utf16, salt, power);
+    let mut key32 = [0u8; 32];
+    key32.copy_from_slice(&key);
+    let cipher = Aes256::new(&key32);
+    let mut encrypted = header.to_vec();
+    encrypted.extend(std::iter::repeat_n(0u8, (16 - header_len % 16) % 16));
+    let mut prev = *header_iv;
+    for chunk in encrypted.chunks_exact_mut(16) {
+        for (b, p) in chunk.iter_mut().zip(prev.iter()) {
+            *b ^= *p;
+        }
+        let block: &mut [u8; 16] = chunk.try_into().unwrap();
+        cipher.encrypt_block(block);
+        prev.copy_from_slice(block);
+    }
+
+    let mut aes_props = Vec::with_capacity(2 + 16 + 16);
+    aes_props.push(0xC0 | (power & 0x3F));
+    aes_props.push(0xFF);
+    aes_props.extend_from_slice(salt);
+    aes_props.extend_from_slice(header_iv);
+
+    // kEncodedHeader + StreamsInfo for the header's own folder.
+    let mut trailer = vec![nid::ENCODED_HEADER];
+    trailer.push(nid::PACK_INFO);
+    trailer.extend(encode_number(data.len() as u64)); // pack_pos: after the file data
+    trailer.extend(encode_number(1));
+    trailer.push(nid::SIZE);
+    trailer.extend(encode_number(encrypted.len() as u64));
+    trailer.push(nid::END);
+    trailer.push(nid::UNPACK_INFO);
+    trailer.push(nid::FOLDER);
+    trailer.extend(encode_number(1));
+    trailer.push(0x00); // External=0
+    trailer.extend(encode_number(1)); // one coder: AES
+    trailer.push(0x04 | 0x20);
+    trailer.extend_from_slice(&[0x06, 0xF1, 0x07, 0x01]);
+    trailer.extend(encode_number(aes_props.len() as u64));
+    trailer.extend_from_slice(&aes_props);
+    trailer.push(nid::CODERS_UNPACK_SIZE);
+    trailer.extend(encode_number(header_len as u64));
+    trailer.push(nid::END);
+    trailer.push(nid::END);
+
+    let trailer_offset = (data.len() + encrypted.len()) as u64;
+    let mut start_header_body = Vec::with_capacity(20);
+    start_header_body.extend(trailer_offset.to_le_bytes());
+    start_header_body.extend((trailer.len() as u64).to_le_bytes());
+    start_header_body.extend(crc32_ieee(&trailer).to_le_bytes());
+
+    let mut archive = Vec::with_capacity(32 + trailer_offset as usize + trailer.len());
+    archive.extend_from_slice(&plain[..8]); // magic + version
+    archive.extend_from_slice(&crc32_ieee(&start_header_body).to_le_bytes());
+    archive.extend(start_header_body);
+    archive.extend_from_slice(data);
+    archive.extend(encrypted);
+    archive.extend(trailer);
+    archive
+}

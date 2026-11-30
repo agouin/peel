@@ -576,17 +576,39 @@ impl SevenzPipeline<'_> {
         // Run the embedded folder decoder against an in-memory
         // sink that just collects bytes.
         let mut collector = HeaderCollectorSink::default();
-        FolderDecoder::new(
+        // 7-Zip's "encrypt file names" encrypts this folder too.
+        // Decrypt it with the configured password; a wrong password
+        // shows up as a decode or parse failure here (there is no
+        // verifier), so report it as PasswordIncorrect.
+        let encrypted = FolderDecoder::folder_is_encrypted(&streams.folders[0]);
+        let password = if encrypted {
+            Some(self.load_password_lazy()?)
+        } else {
+            None
+        };
+        let wrong_password = || {
+            SevenzPipelineError::Sevenz(SevenzError::Encryption(EncryptionError::PasswordIncorrect))
+        };
+        let decoded = FolderDecoder::with_password(
             &streams.folders[0],
             streams,
             0,
             &[u32::MAX], // dummy file index (not used by collector)
             &mut packed_reader,
+            password.as_ref(),
         )
-        .decode(&mut collector)
-        .map_err(SevenzPipelineError::FolderDecode)?;
+        .decode(&mut collector);
+        match decoded {
+            Ok(_) => {}
+            Err(_) if encrypted => return Err(wrong_password()),
+            Err(e) => return Err(SevenzPipelineError::FolderDecode(e)),
+        }
 
-        parse_decoded_header(&collector.bytes).map_err(SevenzPipelineError::Sevenz)
+        match parse_decoded_header(&collector.bytes) {
+            Ok(h) => Ok(h),
+            Err(_) if encrypted => Err(wrong_password()),
+            Err(e) => Err(SevenzPipelineError::Sevenz(e)),
+        }
     }
 
     /// Block until every chunk covering `[start, end)` is
