@@ -88,6 +88,10 @@ struct EntryState {
     /// Expected CRC-32 from the central directory. Compared at
     /// [`ZipSink::end_entry`].
     expected_crc: u32,
+    /// Whether [`ZipSink::end_entry`] compares the CRC. Off for
+    /// WinZip AE-2 entries, whose CRC field is zero by spec (the HMAC
+    /// authenticates them instead).
+    check_crc: bool,
     /// Entry name as recorded in the central directory; carried for
     /// error messages.
     name: String,
@@ -289,6 +293,7 @@ impl ZipSink {
             expected_size,
             crc: Crc32::new(),
             expected_crc,
+            check_crc: true,
             name: entry_name.to_string(),
         });
         Ok(BeginEntryOutcome::File { path })
@@ -433,6 +438,7 @@ impl ZipSink {
             expected_size,
             crc,
             expected_crc,
+            check_crc: true,
             name: entry_name.to_string(),
         });
         Ok(BeginEntryOutcome::File { path })
@@ -532,7 +538,7 @@ impl ZipSink {
             SinkError::Io { path, source }
         })?;
         let computed = entry.crc.finalize();
-        if computed != entry.expected_crc {
+        if entry.check_crc && computed != entry.expected_crc {
             let name = entry.name.clone();
             self.poisoned = true;
             return Err(SinkError::Io {
@@ -553,6 +559,15 @@ impl ZipSink {
             crc: computed,
             path: entry.path,
         })
+    }
+
+    /// Skip the CRC comparison for the entry in flight (WinZip AE-2:
+    /// the CRC field is zero by spec and the HMAC is the integrity
+    /// check).
+    pub fn skip_crc_check(&mut self) {
+        if let Some(e) = self.current.as_mut() {
+            e.check_crc = false;
+        }
     }
 
     /// Finalize the sink. Must be called after the last
@@ -681,6 +696,34 @@ mod tests {
 
         let written = fs::read(root.join("greetings.txt")).expect("read");
         assert_eq!(written, payload);
+    }
+
+    #[test]
+    fn crc_mismatch_fails_unless_the_check_is_skipped() {
+        let root = unique_dir("skip_crc");
+        let _g = CleanupOnDrop(root.clone());
+        let mut sink = ZipSink::new(&root).expect("new");
+        let payload = b"stored with a zero CRC";
+
+        // A zero CRC that doesn't match the data is still an error by
+        // default (AE-1 and unencrypted entries).
+        sink.begin_entry(0, "checked.txt", payload.len() as u64, 0)
+            .expect("begin");
+        sink.write_entry(payload).expect("write");
+        assert!(sink.end_entry().is_err());
+
+        // With the check skipped (AE-2), the same entry is accepted.
+        let root2 = unique_dir("skip_crc_ae2");
+        let _g2 = CleanupOnDrop(root2.clone());
+        let mut sink = ZipSink::new(&root2).expect("new");
+        sink.begin_entry(0, "ae2.txt", payload.len() as u64, 0)
+            .expect("begin");
+        sink.skip_crc_check();
+        sink.write_entry(payload).expect("write");
+        let fin = sink.end_entry().expect("end");
+        assert_eq!(fin.crc, ieee(payload));
+        sink.close().expect("close");
+        assert_eq!(fs::read(root2.join("ae2.txt")).expect("read"), payload);
     }
 
     #[test]
