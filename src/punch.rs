@@ -286,7 +286,8 @@ mod linux {
     const FALLBACK_PAGE_SIZE: u64 = 4096;
 
     extern "C" {
-        // Use the 64-bit-offset entry point on 32-bit glibc.
+        // 32-bit glibc's `off_t` is 32-bit, so bind to `fallocate64` there.
+        // musl's `off_t` is always 64-bit, so the bare symbol is correct.
         #[cfg_attr(
             all(target_env = "gnu", target_pointer_width = "32"),
             link_name = "fallocate64"
