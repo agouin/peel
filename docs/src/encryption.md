@@ -140,7 +140,8 @@ that into `EncryptionError::PasswordIncorrect` when it knows the
 folder is encrypted.
 
 All folders in an archive share one password (loaded lazily on the
-first encrypted folder), matching 7-Zip's own behaviour. Resume
+first encrypted folder, which is the header's folder when the archive
+was made with "Encrypt file names"), matching 7-Zip's own behaviour. Resume
 restarts the in-flight folder from byte 0, the same constraint as
 RAR5's per-file encryption, for the same reason (CBC chain state).
 

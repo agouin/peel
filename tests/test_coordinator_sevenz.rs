@@ -443,6 +443,48 @@ fn round_trip_aes_encrypted_archive_with_encrypted_header() {
 }
 
 #[test]
+fn encrypted_header_reads_the_password_source_once() {
+    // The header folder and the data folder are both encrypted. An
+    // `fd:N` source can be read only once (the second read hits
+    // EOF), so this fails unless the password loaded for the header
+    // is reused for the data.
+    use std::os::fd::AsRawFd;
+
+    let password = b"correct horse battery staple";
+    let files: Vec<(&str, Vec<u8>)> = vec![("alpha.txt", b"read the password once".to_vec())];
+    let body = build_aes_copy_sevenz_encrypted_header(
+        password,
+        &[0x21u8; 16],
+        &[0x43u8; 16],
+        &[0x65u8; 16],
+        4,
+        &files,
+    );
+    let server = MockServer::start(ok_handler(body));
+
+    let (pw_path, _pw_dir) = temp_password_file("sevenz_enc_header_fd_pw", password);
+    let pw_file = fs::File::open(&pw_path).expect("open password file");
+    let work = unique_dir("sevenz_enc_header_fd_out");
+    let _g = CleanupDir(work.clone());
+
+    let args = make_args(
+        &server,
+        OutputTarget::Dir(work.clone()),
+        coord_config_with_password(
+            64 * 1024,
+            peel::secret::source::PasswordSource::Fd(pw_file.as_raw_fd()),
+        ),
+    );
+    run(args).expect("extracts with a password source that can be read once");
+    drop(pw_file);
+
+    let extracted = read_dir_recursive(&work);
+    assert_eq!(extracted.len(), 1, "found: {extracted:?}");
+    assert_eq!(extracted[0].0, files[0].0);
+    assert_eq!(extracted[0].1, files[0].1);
+}
+
+#[test]
 fn encrypted_header_wrong_password_surfaces_password_incorrect() {
     // The header has no password verifier, so a wrong key shows up
     // as a header that fails to decode or parse.
