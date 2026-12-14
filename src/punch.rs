@@ -243,7 +243,7 @@ pub use windows::WindowsPuncher;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::ffi::c_void;
+    use std::ffi::{c_long, c_void};
     use std::io;
     use std::os::fd::AsRawFd;
     use std::ptr::NonNull;
@@ -286,14 +286,12 @@ mod linux {
     const FALLBACK_PAGE_SIZE: u64 = 4096;
 
     extern "C" {
-        // `int fallocate(int fd, int mode, off_t offset, off_t len);` —
-        // the Linux-specific syscall wrapper, exposed by both glibc and
-        // musl. We declare `off_t` as `i64` because every target we
-        // support is 64-bit Linux, where `off_t` is always 64-bit. (We
-        // can't use `fallocate64`: glibc exposes it as the explicit
-        // 64-bit-offset alias, but musl does not — under musl `off_t`
-        // is unconditionally 64-bit and only the bare `fallocate`
-        // symbol exists.)
+        // 32-bit glibc's `off_t` is 32-bit, so bind to `fallocate64` there.
+        // musl's `off_t` is always 64-bit, so the bare symbol is correct.
+        #[cfg_attr(
+            all(target_env = "gnu", target_pointer_width = "32"),
+            link_name = "fallocate64"
+        )]
         fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
 
         // `int madvise(void *addr, size_t length, int advice);` —
@@ -309,7 +307,7 @@ mod linux {
         // align their punch ranges to whole pages. On Apple Silicon
         // Asahi kernels (`+16k`) this is 16 KiB; on conventional
         // x86_64 kernels it is 4 KiB.
-        fn sysconf(name: i32) -> i64;
+        fn sysconf(name: i32) -> c_long;
     }
 
     /// Return the runtime page size reported by the kernel via
