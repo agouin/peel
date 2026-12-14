@@ -243,7 +243,7 @@ pub use windows::WindowsPuncher;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::ffi::c_void;
+    use std::ffi::{c_long, c_void};
     use std::io;
     use std::os::fd::AsRawFd;
     use std::ptr::NonNull;
@@ -307,7 +307,7 @@ mod linux {
         // align their punch ranges to whole pages. On Apple Silicon
         // Asahi kernels (`+16k`) this is 16 KiB; on conventional
         // x86_64 kernels it is 4 KiB.
-        fn sysconf(name: i32) -> i64;
+        fn sysconf(name: i32) -> c_long;
     }
 
     /// Return the runtime page size reported by the kernel via

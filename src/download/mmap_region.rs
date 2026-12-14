@@ -62,7 +62,12 @@ const MS_ASYNC: i32 = 0x01;
 extern "C" {
     /// `void *mmap(void *addr, size_t length, int prot, int flags,
     ///              int fd, off_t offset);` — returns `MAP_FAILED`
-    /// (`(void *)-1`) on error.
+    /// (`(void *)-1`) on error. 32-bit glibc's `off_t` is 32-bit, so
+    /// bind to `mmap64` there.
+    #[cfg_attr(
+        all(target_env = "gnu", target_pointer_width = "32"),
+        link_name = "mmap64"
+    )]
     fn mmap(
         addr: *mut c_void,
         length: usize,

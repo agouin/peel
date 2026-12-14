@@ -1098,9 +1098,9 @@ fn check_rlimit_nofile(workers: u32) {
 }
 
 mod ffi {
-    /// Mirrors `struct rlimit` from `<sys/resource.h>` on 64-bit
-    /// Linux glibc/musl. Both `rlim_t` fields are unsigned 64-bit
-    /// integers on every architecture peel runs on.
+    /// Mirrors `struct rlimit64`, which matches `struct rlimit` on musl
+    /// and 64-bit glibc. 32-bit glibc's `rlim_t` is 32-bit, so
+    /// `getrlimit` binds to `getrlimit64` there.
     #[repr(C)]
     pub struct Rlimit {
         pub cur: u64,
@@ -1109,6 +1109,10 @@ mod ffi {
 
     extern "C" {
         /// `int getrlimit(int resource, struct rlimit *rlim);`
+        #[cfg_attr(
+            all(target_env = "gnu", target_pointer_width = "32"),
+            link_name = "getrlimit64"
+        )]
         pub fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
     }
 }
