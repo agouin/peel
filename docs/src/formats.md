@@ -172,8 +172,11 @@ Supported coders:
 - LZMA
 - LZMA2
 
-Header forms: plain `Header` and unencrypted `EncodedHeader` (the
-trailer compresses metadata with an unencrypted coder chain).
+Header forms: plain `Header` and `EncodedHeader` (the trailer
+compresses metadata with its own coder chain). An `EncodedHeader`
+encrypted with AES-256 (7-Zip's "Encrypt file names", `-mhe=on`) is
+decrypted with the password from `--password-from`, which is read
+once per archive.
 Encryption ships for AES-256-CBC under the
 [7z KDF](./encryption.md#7z) (`crate::crypto::sevenz_kdf`).
 

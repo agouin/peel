@@ -34,7 +34,8 @@ mod support;
 
 use support::mock_server::{MockResponse, MockServer};
 use support::sevenz_fixtures::{
-    build_aes_copy_sevenz, build_copy_sevenz, build_copy_sevenz_with_trailer_padding,
+    build_aes_copy_sevenz, build_aes_copy_sevenz_encrypted_header, build_copy_sevenz,
+    build_copy_sevenz_with_trailer_padding,
 };
 
 static UNIQ: AtomicU64 = AtomicU64::new(0);
@@ -393,6 +394,134 @@ fn round_trip_aes_encrypted_archive() {
         assert_eq!(got.0, want.0);
         assert_eq!(got.1, want.1);
     }
+}
+
+#[test]
+fn round_trip_aes_encrypted_archive_with_encrypted_header() {
+    // 7-Zip's "Encrypt file names" (`-mhe=on`) encrypts the header
+    // too; it has to be decrypted with the configured password.
+    let password = b"correct horse battery staple";
+    let files: Vec<(&str, Vec<u8>)> = vec![
+        ("alpha.txt", b"hello, encrypted header".to_vec()),
+        (
+            "nested/beta.bin",
+            (0..2048u32).map(|i| (i * 7) as u8).collect(),
+        ),
+    ];
+    let body = build_aes_copy_sevenz_encrypted_header(
+        password,
+        &[0x42u8; 16],
+        &[0x77u8; 16],
+        &[0x19u8; 16],
+        8,
+        &files,
+    );
+    let server = MockServer::start(ok_handler(body));
+
+    let (pw_path, _pw_dir) = temp_password_file("sevenz_enc_header_pw", password);
+    let work = unique_dir("sevenz_enc_header_round_trip");
+    let _g = CleanupDir(work.clone());
+
+    let args = make_args(
+        &server,
+        OutputTarget::Dir(work.clone()),
+        coord_config_with_password(
+            64 * 1024,
+            peel::secret::source::PasswordSource::File(pw_path.clone()),
+        ),
+    );
+    run(args).expect("extracts a 7z archive with an encrypted header");
+
+    let extracted = read_dir_recursive(&work);
+    let mut sorted: Vec<(&str, Vec<u8>)> = files.clone();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    assert_eq!(extracted.len(), sorted.len(), "found: {extracted:?}");
+    for (got, want) in extracted.iter().zip(sorted.iter()) {
+        assert_eq!(got.0, want.0);
+        assert_eq!(got.1, want.1);
+    }
+}
+
+#[test]
+fn encrypted_header_reads_the_password_source_once() {
+    // The header folder and the data folder are both encrypted. An
+    // `fd:N` source can be read only once (the second read hits
+    // EOF), so this fails unless the password loaded for the header
+    // is reused for the data.
+    use std::os::fd::AsRawFd;
+
+    let password = b"correct horse battery staple";
+    let files: Vec<(&str, Vec<u8>)> = vec![("alpha.txt", b"read the password once".to_vec())];
+    let body = build_aes_copy_sevenz_encrypted_header(
+        password,
+        &[0x21u8; 16],
+        &[0x43u8; 16],
+        &[0x65u8; 16],
+        4,
+        &files,
+    );
+    let server = MockServer::start(ok_handler(body));
+
+    let (pw_path, _pw_dir) = temp_password_file("sevenz_enc_header_fd_pw", password);
+    let pw_file = fs::File::open(&pw_path).expect("open password file");
+    let work = unique_dir("sevenz_enc_header_fd_out");
+    let _g = CleanupDir(work.clone());
+
+    let args = make_args(
+        &server,
+        OutputTarget::Dir(work.clone()),
+        coord_config_with_password(
+            64 * 1024,
+            peel::secret::source::PasswordSource::Fd(pw_file.as_raw_fd()),
+        ),
+    );
+    run(args).expect("extracts with a password source that can be read once");
+    drop(pw_file);
+
+    let extracted = read_dir_recursive(&work);
+    assert_eq!(extracted.len(), 1, "found: {extracted:?}");
+    assert_eq!(extracted[0].0, files[0].0);
+    assert_eq!(extracted[0].1, files[0].1);
+}
+
+#[test]
+fn encrypted_header_wrong_password_surfaces_password_incorrect() {
+    // The header has no password verifier, so a wrong key shows up
+    // as a header that fails to decode or parse.
+    let files: Vec<(&str, Vec<u8>)> = vec![("locked.txt", b"secret".to_vec())];
+    let body = build_aes_copy_sevenz_encrypted_header(
+        b"correct password",
+        &[0x33u8; 16],
+        &[0x55u8; 16],
+        &[0x66u8; 16],
+        4,
+        &files,
+    );
+    let server = MockServer::start(ok_handler(body));
+
+    let (pw_path, _pw_dir) =
+        temp_password_file("sevenz_enc_header_wrong_pw", b"definitely-not-right");
+    let work = unique_dir("sevenz_enc_header_wrong_pw_out");
+    let _g = CleanupDir(work.clone());
+
+    let args = make_args(
+        &server,
+        OutputTarget::Dir(work.clone()),
+        coord_config_with_password(
+            64 * 1024,
+            peel::secret::source::PasswordSource::File(pw_path.clone()),
+        ),
+    );
+    let err = run(args).expect_err("wrong password should fail");
+    let msg = format!("{err:?}\n{err}");
+    assert!(
+        msg.contains("password did not match") || msg.contains("PasswordIncorrect"),
+        "expected PasswordIncorrect-shaped error, got: {msg}",
+    );
+    assert!(
+        read_dir_recursive(&work).is_empty(),
+        "nothing should be extracted"
+    );
 }
 
 #[test]

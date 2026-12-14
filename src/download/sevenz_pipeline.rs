@@ -302,7 +302,14 @@ impl SevenzPipeline<'_> {
             });
         }
 
-        let header = self.parse_full_header(&signature, &trailer_bytes)?;
+        // Lazily-loaded password cache. Populated on the first
+        // encrypted folder (the encrypted header's folder included);
+        // reused across subsequent encrypted folders so the password
+        // source is read at most once per archive (an interactive
+        // prompt fires once; an `fd:N` source is read once). Stays
+        // `None` for archives without encryption.
+        let mut password_cache: Option<Password> = None;
+        let header = self.parse_full_header(&signature, &trailer_bytes, &mut password_cache)?;
 
         // Install the parsed file list on the sink. The
         // coordinator constructs the sink with no files (since
@@ -331,11 +338,6 @@ impl SevenzPipeline<'_> {
 
         // Step 3: per-folder extraction.
         let completed_set: HashSet<u32> = resume.folders_completed.iter().copied().collect();
-        // Lazily-loaded password cache. Populated on the first
-        // encrypted folder; reused across subsequent encrypted
-        // folders so an interactive prompt fires at most once per
-        // archive. Stays `None` for archives without encryption.
-        let mut password_cache: Option<Password> = None;
         if let Some(streams) = header.main_streams.as_ref() {
             let pack_origin = SIGNATURE_HEADER_LEN as u64;
             let pack_section_start =
@@ -417,12 +419,8 @@ impl SevenzPipeline<'_> {
                 // ensures only the first encrypted folder prompts;
                 // subsequent ones reuse the same loaded password.
                 let folder_encrypted = FolderDecoder::folder_is_encrypted(&streams.folders[i]);
-                if folder_encrypted && password_cache.is_none() {
-                    let pw = self.load_password_lazy()?;
-                    password_cache = Some(pw);
-                }
                 let pw_ref: Option<&Password> = if folder_encrypted {
-                    password_cache.as_ref()
+                    Some(self.cached_password(&mut password_cache)?)
                 } else {
                     None
                 };
@@ -501,17 +499,30 @@ impl SevenzPipeline<'_> {
         })
     }
 
+    /// Return the cached password, loading it from the configured
+    /// source on first use.
+    fn cached_password<'c>(
+        &self,
+        cache: &'c mut Option<Password>,
+    ) -> Result<&'c Password, SevenzPipelineError> {
+        match cache {
+            Some(pw) => Ok(pw),
+            None => Ok(cache.insert(self.load_password_lazy()?)),
+        }
+    }
+
     /// Parse the trailer, decoding an embedded `EncodedHeader`
     /// folder if present.
     fn parse_full_header(
         &self,
         signature: &SignatureHeader,
         trailer_bytes: &[u8],
+        password_cache: &mut Option<Password>,
     ) -> Result<Header, SevenzPipelineError> {
         match parse_trailer(trailer_bytes).map_err(SevenzPipelineError::Sevenz)? {
             Trailer::Plain(h) => Ok(h),
             Trailer::Encoded { streams_info } => {
-                self.decode_embedded_header(signature, &streams_info)
+                self.decode_embedded_header(signature, &streams_info, password_cache)
             }
         }
     }
@@ -523,6 +534,7 @@ impl SevenzPipeline<'_> {
         &self,
         _signature: &SignatureHeader,
         streams: &StreamsInfo,
+        password_cache: &mut Option<Password>,
     ) -> Result<Header, SevenzPipelineError> {
         if streams.folders.len() != 1 {
             return Err(SevenzPipelineError::Sevenz(SevenzError::CorruptHeader {
@@ -556,6 +568,13 @@ impl SevenzPipeline<'_> {
                 ),
             }));
         }
+        // Wait for the whole packed range first, so a download that
+        // ends before delivering it surfaces as
+        // `DownloadFinishedEarly` rather than as a decode failure.
+        // Steer workers here first: the trailer left the cursor past
+        // this range, and the cap is still exempt until the reader below.
+        self.cursor.store(inner_start, Ordering::Release);
+        self.wait_for_range(inner_start, inner_end)?;
         // The EncodedHeader's folder is small (a compressed
         // copy of the trailer); stream it via the same slice
         // reader the main folder loop uses. The reader seeds
@@ -576,17 +595,39 @@ impl SevenzPipeline<'_> {
         // Run the embedded folder decoder against an in-memory
         // sink that just collects bytes.
         let mut collector = HeaderCollectorSink::default();
-        FolderDecoder::new(
+        // 7-Zip's "encrypt file names" encrypts this folder too.
+        // Decrypt it with the configured password; a wrong password
+        // shows up as a corrupt-header failure here (there is no
+        // verifier), so report it as PasswordIncorrect.
+        let encrypted = FolderDecoder::folder_is_encrypted(&streams.folders[0]);
+        let password = if encrypted {
+            Some(self.cached_password(password_cache)?)
+        } else {
+            None
+        };
+        let wrong_password = || {
+            SevenzPipelineError::Sevenz(SevenzError::Encryption(EncryptionError::PasswordIncorrect))
+        };
+        let decoded = FolderDecoder::with_password(
             &streams.folders[0],
             streams,
             0,
             &[u32::MAX], // dummy file index (not used by collector)
             &mut packed_reader,
+            password,
         )
-        .decode(&mut collector)
-        .map_err(SevenzPipelineError::FolderDecode)?;
+        .decode(&mut collector);
+        match decoded {
+            Ok(_) => {}
+            Err(SevenzError::CorruptHeader { .. }) if encrypted => return Err(wrong_password()),
+            Err(e) => return Err(SevenzPipelineError::FolderDecode(e)),
+        }
 
-        parse_decoded_header(&collector.bytes).map_err(SevenzPipelineError::Sevenz)
+        match parse_decoded_header(&collector.bytes) {
+            Ok(h) => Ok(h),
+            Err(_) if encrypted => Err(wrong_password()),
+            Err(e) => Err(SevenzPipelineError::Sevenz(e)),
+        }
     }
 
     /// Block until every chunk covering `[start, end)` is
@@ -1038,6 +1079,197 @@ mod tests {
         archive.extend(pack_bytes);
         archive.extend(trailer);
         archive
+    }
+
+    /// Rewrite a plain-header archive from [`build_copy_sevenz`] so
+    /// its header is stored as an `EncodedHeader`: the plain header
+    /// bytes become a second packed stream (COPY coder) right after
+    /// the file data. Returns the archive and the packed header's
+    /// `(start, end)` byte range.
+    fn build_copy_sevenz_encoded_header(files: &[(&str, Vec<u8>)]) -> (Vec<u8>, (u64, u64)) {
+        use crate::decode::sevenz::header::nid;
+
+        let plain = build_copy_sevenz(files);
+        let pack_size: u64 = files.iter().map(|(_, p)| p.len() as u64).sum();
+        let header_start = 32 + pack_size as usize;
+        let header_bytes = plain[header_start..].to_vec();
+        let header_len = header_bytes.len() as u64;
+
+        let mut trailer = vec![nid::ENCODED_HEADER];
+        trailer.push(nid::PACK_INFO);
+        trailer.extend(encode_number(pack_size)); // pack_pos
+        trailer.extend(encode_number(1)); // num_pack_streams
+        trailer.push(nid::SIZE);
+        trailer.extend(encode_number(header_len));
+        trailer.push(nid::END);
+        trailer.push(nid::UNPACK_INFO);
+        trailer.push(nid::FOLDER);
+        trailer.extend(encode_number(1)); // NumFolders
+        trailer.push(0x00); // External=0
+        trailer.extend(encode_number(1)); // NumCoders
+        trailer.push(0x01); // flags: idSize=1, simple
+        trailer.push(0x00); // codec id COPY
+        trailer.push(nid::CODERS_UNPACK_SIZE);
+        trailer.extend(encode_number(header_len));
+        trailer.push(nid::END);
+        trailer.push(nid::END);
+
+        let trailer_offset = pack_size + header_len; // relative to byte 32
+        let mut start_header_body = Vec::with_capacity(20);
+        start_header_body.extend(trailer_offset.to_le_bytes());
+        start_header_body.extend((trailer.len() as u64).to_le_bytes());
+        start_header_body.extend(crc32_ieee(&trailer).to_le_bytes());
+        let start_header_crc = crc32_ieee(&start_header_body);
+
+        let mut archive = plain[..header_start].to_vec();
+        archive[8..12].copy_from_slice(&start_header_crc.to_le_bytes());
+        archive[12..32].copy_from_slice(&start_header_body);
+        archive.extend(header_bytes);
+        archive.extend(trailer);
+        let start = header_start as u64;
+        (archive, (start, start + header_len))
+    }
+
+    #[test]
+    fn encoded_header_short_download_surfaces_download_finished_early() {
+        let root = unique_dir("encoded-header-short");
+        let _g_root = CleanupOnDrop(root.clone());
+
+        let payload: Vec<u8> = (0..200u32).map(|i| i as u8).collect();
+        let (archive, (header_start, header_end)) =
+            build_copy_sevenz_encoded_header(&[("a.bin", payload)]);
+
+        let chunk_size: u64 = 8;
+        let (sparse, _full_bitmap, sparse_path, done, outcome) = ready_sparse(&archive, chunk_size);
+        let _g_sparse = CleanupOnDrop(sparse_path.clone());
+
+        // The download finished, but one chunk inside the packed
+        // header never landed. The trailer itself is complete.
+        let missing = header_start / chunk_size + 1;
+        assert!(
+            (missing + 1) * chunk_size <= header_end,
+            "missing chunk must lie inside the packed header"
+        );
+        let chunk_count =
+            u32::try_from(archive.len().div_ceil(chunk_size as usize)).expect("u32 chunks");
+        let bitmap = Arc::new(ChunkBitmap::new(chunk_count));
+        for i in 0..chunk_count {
+            if u64::from(i) != missing {
+                bitmap.mark_complete(ChunkIndex::new(i));
+            }
+        }
+        let cursor = Arc::new(AtomicU64::new(0));
+        let mut sink = SevenzSink::new(&root).expect("sink");
+
+        let pipeline = SevenzPipeline {
+            config: SevenzPipelineConfig {
+                total_size: archive.len() as u64,
+                chunk_size,
+                poll_interval: Duration::from_millis(1),
+            },
+            sparse: &sparse,
+            bitmap: &bitmap,
+            cursor: &cursor,
+            download_done: &done,
+            download_outcome: &outcome,
+            progress_state: None,
+            password_source: None,
+            password_label: "test.7z",
+        };
+        let puncher = NoopPuncher::new();
+        let err = pipeline
+            .run(
+                &mut sink,
+                &puncher,
+                SevenzResumeState::default(),
+                |_| Ok(()),
+            )
+            .expect_err("a missing header chunk must fail");
+        match err {
+            SevenzPipelineError::DownloadFinishedEarly { chunk, .. } => {
+                assert_eq!(u64::from(chunk), missing);
+            }
+            other => panic!("expected DownloadFinishedEarly, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encoded_header_wait_steers_cursor_to_header() {
+        // The trailer leaves the cursor past the header; without
+        // steering, workers would walk the whole archive before it.
+        let root = unique_dir("encoded-header-steer");
+        let _g_root = CleanupOnDrop(root.clone());
+
+        let payload: Vec<u8> = (0..200u32).map(|i| i as u8).collect();
+        let (archive, (header_start, header_end)) =
+            build_copy_sevenz_encoded_header(&[("a.bin", payload)]);
+
+        let chunk_size: u64 = 8;
+        let (sparse, _full_bitmap, sparse_path, _done, outcome) =
+            ready_sparse(&archive, chunk_size);
+        let _g_sparse = CleanupOnDrop(sparse_path.clone());
+
+        // Hold back the chunks lying wholly inside the packed header.
+        let held = header_start.div_ceil(chunk_size)..header_end / chunk_size;
+        assert!(!held.is_empty(), "header must span a whole chunk");
+        let chunk_count =
+            u32::try_from(archive.len().div_ceil(chunk_size as usize)).expect("u32 chunks");
+        let bitmap = Arc::new(ChunkBitmap::new(chunk_count));
+        for i in 0..chunk_count {
+            if !held.contains(&u64::from(i)) {
+                bitmap.mark_complete(ChunkIndex::new(i));
+            }
+        }
+        let cursor = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let (steered, result) = thread::scope(|s| {
+            let run = s.spawn(|| {
+                let mut sink = SevenzSink::new(&root).expect("sink");
+                let pipeline = SevenzPipeline {
+                    config: SevenzPipelineConfig {
+                        total_size: archive.len() as u64,
+                        chunk_size,
+                        poll_interval: Duration::from_millis(1),
+                    },
+                    sparse: &sparse,
+                    bitmap: &bitmap,
+                    cursor: &cursor,
+                    download_done: &done,
+                    download_outcome: &outcome,
+                    progress_state: None,
+                    password_source: None,
+                    password_label: "test.7z",
+                };
+                let puncher = NoopPuncher::new();
+                pipeline
+                    .run(
+                        &mut sink,
+                        &puncher,
+                        SevenzResumeState::default(),
+                        |_| Ok(()),
+                    )
+                    .map(|_| ())
+            });
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut steered = false;
+            while std::time::Instant::now() < deadline {
+                if (header_start..header_end).contains(&cursor.load(Ordering::Acquire)) {
+                    steered = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            for i in held.clone() {
+                bitmap.mark_complete(ChunkIndex::new(u32::try_from(i).expect("u32 chunk")));
+            }
+            done.store(true, Ordering::Release);
+            (steered, run.join().expect("pipeline thread"))
+        });
+
+        assert!(steered, "cursor never moved into the packed header range");
+        result.expect("extracts once the header chunks land");
     }
 
     #[test]
