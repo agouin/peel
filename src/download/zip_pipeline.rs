@@ -62,7 +62,7 @@ use crate::zip::aes_decrypt::{AesKeys, VERIFIER_LEN};
 use crate::zip::encrypt_legacy::{
     verify_password as zipcrypto_verify, HEADER_LEN as ZIPCRYPTO_HEADER_LEN,
 };
-use crate::zip::format::{AesExtra, LFH_FIXED_LEN};
+use crate::zip::format::{AesExtra, AesVersion, LFH_FIXED_LEN};
 use crate::zip::{
     find_eocd, parse_central_directory, CentralDirectoryEntry, EncryptionError, EntryDecodeError,
     LocalFileHeader, ZipError, MAX_EOCD_TAIL_BYTES,
@@ -641,10 +641,7 @@ impl<'a> ZipPipeline<'a> {
         };
         // AE-2 entries store a zero CRC by spec; the
         // HMAC (checked by the AES reader) is their integrity check.
-        if entry
-            .aes
-            .is_some_and(|a| a.version == crate::zip::format::AesVersion::Ae2)
-        {
+        if entry.aes.is_some_and(|a| a.version == AesVersion::Ae2) {
             sink.skip_crc_check();
         }
 
