@@ -571,6 +571,9 @@ impl SevenzPipeline<'_> {
         // Wait for the whole packed range first, so a download that
         // ends before delivering it surfaces as
         // `DownloadFinishedEarly` rather than as a decode failure.
+        // Steer workers here first: the trailer left the cursor past
+        // this range, and the cap is still exempt until the reader below.
+        self.cursor.store(inner_start, Ordering::Release);
         self.wait_for_range(inner_start, inner_end)?;
         // The EncodedHeader's folder is small (a compressed
         // copy of the trailer); stream it via the same slice
@@ -1188,6 +1191,85 @@ mod tests {
             }
             other => panic!("expected DownloadFinishedEarly, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn encoded_header_wait_steers_cursor_to_header() {
+        // The trailer leaves the cursor past the header; without
+        // steering, workers would walk the whole archive before it.
+        let root = unique_dir("encoded-header-steer");
+        let _g_root = CleanupOnDrop(root.clone());
+
+        let payload: Vec<u8> = (0..200u32).map(|i| i as u8).collect();
+        let (archive, (header_start, header_end)) =
+            build_copy_sevenz_encoded_header(&[("a.bin", payload)]);
+
+        let chunk_size: u64 = 8;
+        let (sparse, _full_bitmap, sparse_path, _done, outcome) =
+            ready_sparse(&archive, chunk_size);
+        let _g_sparse = CleanupOnDrop(sparse_path.clone());
+
+        // Hold back the chunks lying wholly inside the packed header.
+        let held = header_start.div_ceil(chunk_size)..header_end / chunk_size;
+        assert!(!held.is_empty(), "header must span a whole chunk");
+        let chunk_count =
+            u32::try_from(archive.len().div_ceil(chunk_size as usize)).expect("u32 chunks");
+        let bitmap = Arc::new(ChunkBitmap::new(chunk_count));
+        for i in 0..chunk_count {
+            if !held.contains(&u64::from(i)) {
+                bitmap.mark_complete(ChunkIndex::new(i));
+            }
+        }
+        let cursor = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let (steered, result) = thread::scope(|s| {
+            let run = s.spawn(|| {
+                let mut sink = SevenzSink::new(&root).expect("sink");
+                let pipeline = SevenzPipeline {
+                    config: SevenzPipelineConfig {
+                        total_size: archive.len() as u64,
+                        chunk_size,
+                        poll_interval: Duration::from_millis(1),
+                    },
+                    sparse: &sparse,
+                    bitmap: &bitmap,
+                    cursor: &cursor,
+                    download_done: &done,
+                    download_outcome: &outcome,
+                    progress_state: None,
+                    password_source: None,
+                    password_label: "test.7z",
+                };
+                let puncher = NoopPuncher::new();
+                pipeline
+                    .run(
+                        &mut sink,
+                        &puncher,
+                        SevenzResumeState::default(),
+                        |_| Ok(()),
+                    )
+                    .map(|_| ())
+            });
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut steered = false;
+            while std::time::Instant::now() < deadline {
+                if (header_start..header_end).contains(&cursor.load(Ordering::Acquire)) {
+                    steered = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            for i in held.clone() {
+                bitmap.mark_complete(ChunkIndex::new(u32::try_from(i).expect("u32 chunk")));
+            }
+            done.store(true, Ordering::Release);
+            (steered, run.join().expect("pipeline thread"))
+        });
+
+        assert!(steered, "cursor never moved into the packed header range");
+        result.expect("extracts once the header chunks land");
     }
 
     #[test]
