@@ -1,5 +1,5 @@
 Name:           peel
-Version:        0.8.0
+Version:        0.8.1
 Release:        %autorelease
 Summary:        Streaming, resumable, space-efficient HTTP archive extractor
 
@@ -65,4 +65,7 @@ install -Dpm0644 target/man/peel.1 -t %{buildroot}%{_mandir}/man1
 %{_mandir}/man1/peel.1*
 
 %changelog
+* Mon Dec 21 2026 Andrew Gouin <andrew@gouin.io> - 0.8.1-1
+- Release v0.8.1.
+
 %autochangelog
