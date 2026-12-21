@@ -112,7 +112,7 @@ docker run --rm --platform linux/<your-arch> \
         addgroup -S builder; adduser -S -G builder builder
         addgroup builder abuild
         su builder -c "abuild-keygen -a -n"
-        cp /home/builder/.abuild/*.rsa.pub /etc/apk/keys/
+        cp /home/builder/.config/abuild/*.rsa.pub /etc/apk/keys/
 
         # Pre-populate the distfiles cache so abuild uses our local
         # files instead of fetching from upstream (which would 404 for

@@ -250,7 +250,12 @@ fn handle_connection(
                 let close = headers.iter().any(|(n, v)| {
                     n.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close")
                 });
-                if write_reply(&mut writer, status, reason, headers, body).is_err() {
+                // A HEAD reply carries the GET's `Content-Length` but no
+                // body (RFC 9110 §9.3.2). Stray body bytes would sit on
+                // the kept-alive connection and race with the client's
+                // next request, failing it intermittently.
+                let send_body = !req.method.eq_ignore_ascii_case("HEAD");
+                if write_reply(&mut writer, status, reason, headers, body, send_body).is_err() {
                     return;
                 }
                 close
@@ -276,7 +281,7 @@ fn handle_connection(
                 {
                     hdrs.push(("Content-Length".into(), total_len.to_string()));
                 }
-                if write_reply(&mut writer, status, reason, &hdrs, partial_body).is_err() {
+                if write_reply(&mut writer, status, reason, &hdrs, partial_body, true).is_err() {
                     return;
                 }
                 // Hold the socket open without sending anything else.
@@ -407,6 +412,7 @@ fn write_reply<W: Write>(
     reason: &str,
     headers: &[(String, String)],
     body: &[u8],
+    send_body: bool,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(256);
     write!(buf, "HTTP/1.1 {status} {reason}\r\n")?;
@@ -426,7 +432,7 @@ fn write_reply<W: Write>(
     }
     buf.extend_from_slice(b"\r\n");
     writer.write_all(&buf)?;
-    if !has_te {
+    if send_body && !has_te {
         writer.write_all(body)?;
     }
     writer.flush()?;
