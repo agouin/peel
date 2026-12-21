@@ -181,7 +181,7 @@ clap = { version = "4", features = ["derive"] }
 # The default `peel` binary does not link it. Sits logically under
 # the `clap` row in `internal/ENGINEERING_STANDARDS.md` §2.2; see
 # `internal/PLAN_packaging.md` §0.2 for the rationale.
-clap_mangen = { version = "0.2", optional = true }
+clap_mangen = { version = "0.3", optional = true }
 # Application-level error reporting at the binary boundary, pre-approved
 # per internal/ENGINEERING_STANDARDS.md §2.2 / §3.2.
 anyhow = "1"
