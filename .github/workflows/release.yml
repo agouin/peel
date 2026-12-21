@@ -633,7 +633,7 @@ jobs:
                 adduser -S -G builder builder 2>/dev/null || true
                 addgroup builder abuild 2>/dev/null || true
                 su builder -s /bin/sh -c "abuild-keygen -a -n" || true
-                cp /home/builder/.abuild/*.rsa.pub /etc/apk/keys/
+                cp /home/builder/.config/abuild/*.rsa.pub /etc/apk/keys/
 
                 # Pre-populate distfiles cache so abuild skips the
                 # network fetch (the vendored tarball does not exist
