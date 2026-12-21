@@ -34,7 +34,7 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
           # Windows binary (`PLAN_v3_windows.md` §11). The runner
           # ships MSVC and Visual Studio Build Tools, so no extra
           # toolchain install. The matrix-gated `if:` steps below
@@ -98,7 +98,7 @@ jobs:
         # consumes the stripped binary too. All Unix matrix hosts can
         # strip their own architecture (the GHA runners are native,
         # not cross): ubuntu-22.04 → x86_64, ubuntu-22.04-arm →
-        # aarch64, macos-14 → aarch64-darwin. The Windows runner
+        # aarch64, macos-15 → aarch64-darwin. The Windows runner
         # doesn't ship a portable `strip`; MSVC's release builds
         # already drop debug info via the linker and pdb sidecar, so
         # the unstripped `peel.exe` is comparable in size to a
